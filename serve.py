@@ -52,6 +52,26 @@ try:
 except ImportError:
   fitz = None
 
+try:
+  import numpy as np  # type: ignore[import-not-found]
+except ImportError:
+  np = None
+
+try:
+  from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+except ImportError:
+  RapidOCR = None
+
+_OCR_ENGINE: Any = None
+
+
+def _get_ocr() -> Any:
+  """Lazily initializes RapidOCR on first visual call (0s startup overhead)."""
+  global _OCR_ENGINE
+  if _OCR_ENGINE is None and RapidOCR is not None:
+    _OCR_ENGINE = RapidOCR()
+  return _OCR_ENGINE
+
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
@@ -80,11 +100,13 @@ KEEP_RECENT_RESULTS = 12
 KEEP_RECENT_IMAGES = int(os.environ.get("KEEP_RECENT_IMAGES", "2"))
 VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "2"))
 ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") != "0"
+ENABLE_OCR = os.environ.get("ENABLE_OCR", "1") != "0"
+ATTACH_IMAGES = os.environ.get("ATTACH_IMAGES", "1") != "0"
 IMAGE_MAX_SIZE = int(os.environ.get("IMAGE_MAX_SIZE", "1600"))
 VISUAL_TAG = "[VISUAL_INSPECTION]"
 IMAGE_EST_TOKENS = 1600
 FINISH_MARGIN_SEC = 180
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 10, 20, 30, 45, 60, 90, 120, 120, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -568,6 +590,47 @@ def _parse_crop_box(
   return (px1, py1, min(width, px2), min(height, py2))
 
 
+def _run_spatial_ocr(img: Any, crop_box: Any = None) -> str:
+  """Runs offline RapidOCR on a PIL image (or zoomed crop) with (x, y) coords."""
+  if not ENABLE_OCR or RapidOCR is None or np is None:
+    return ""
+  engine = _get_ocr()
+  if engine is None:
+    return ""
+  orig_w, orig_h = img.size
+  box = _parse_crop_box(crop_box, orig_w, orig_h)
+  sub = img.crop(box) if box is not None else img
+  sw, sh = sub.size
+  # Upscale small crops for sharper OCR on dense drawing callouts
+  if box is not None and max(sw, sh) < 1400:
+    scale = min(2.0, 1400.0 / max(1, max(sw, sh)))
+    resample = getattr(getattr(PILImage, "Resampling", PILImage), "LANCZOS", 1)
+    sub = sub.resize((max(1, int(sw * scale)), max(1, int(sh * scale))), resample)
+  rw, rh = sub.size
+  arr = np.array(sub.convert("RGB"))
+  res, _ = engine(arr)
+  if not res:
+    return "(OCR detected no text in this region)"
+  # Map coordinates back to normalized full-image [0, 1] space
+  ox0 = (box[0] / orig_w) if box else 0.0
+  oy0 = (box[1] / orig_h) if box else 0.0
+  span_x = ((box[2] - box[0]) / orig_w) if box else 1.0
+  span_y = ((box[3] - box[1]) / orig_h) if box else 1.0
+  items = []
+  for poly, txt, score in res:
+    cx_rel = sum(pt[0] for pt in poly) / 4.0 / max(1, rw)
+    cy_rel = sum(pt[1] for pt in poly) / 4.0 / max(1, rh)
+    fx = ox0 + cx_rel * span_x
+    fy = oy0 + cy_rel * span_y
+    items.append((fy, fx, float(score), str(txt).strip()))
+  # Sort into reading rows (y bucketed every ~0.012 of full height, then left-to-right)
+  items.sort(key=lambda r: (round(r[0] / 0.012), r[1]))
+  lines = [f"OCR extracted {len(items)} text item(s) (normalized x,y in [0,1]):"]
+  for fy, fx, sc, txt in items:
+    lines.append(f"  ({fx:.3f},{fy:.3f}) [{sc:.2f}] {txt}")
+  return clip("\n".join(lines), 18000)
+
+
 def _encode_pil_image(
     img: Any, crop_box: Any = None, max_size: int = IMAGE_MAX_SIZE
 ) -> tuple[str, str]:
@@ -996,7 +1059,10 @@ class Agent:
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
     # whether calls go to the Responses API rather than Chat Completions
-    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.responses = (
+        MODEL.lower().startswith(RESPONSES_MODELS)
+        and os.environ.get("FORCE_CHAT_COMPLETIONS", "0") != "1"
+    )
     self.finish_margin = FINISH_MARGIN_SEC
     self.pending_images: list[tuple[str, str]] = []
     self.verify_done = 0
@@ -1916,7 +1982,7 @@ class Agent:
       crop_box: list[float] | None = None,
       max_size: int = IMAGE_MAX_SIZE,
   ) -> str:
-    """Loads an image from the task container, optionally zooms/crops, and attaches it."""
+    """Loads an image, runs spatial OCR, and (when enabled) attaches the image."""
     if PILImage is None:
       return "error: Pillow is not installed in the harness environment"
     resolved = self.path(path)
@@ -1929,15 +1995,26 @@ class Agent:
       )
     try:
       with PILImage.open(io.BytesIO(data)) as img:
+        img.load()
         data_url, meta = _encode_pil_image(img, crop_box=crop_box, max_size=max_size)
+        ocr_text = await asyncio.to_thread(_run_spatial_ocr, img, crop_box)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       return f"error decoding image {path}: {exc}"
     label = f"{path}" + (f" crop={crop_box}" if crop_box else "")
-    self.pending_images.append((label, data_url))
-    return (
-        f"Attached image {path} ({meta}). Inspect the attached image below;"
-        " zoom into any dense table/callout/note with crop_box=[x1,y1,x2,y2]."
-    )
+    if ATTACH_IMAGES:
+      self.pending_images.append((label, data_url))
+      head = (
+          f"Attached image {path} ({meta}). Inspect the attached image below"
+          " AND cross-check with spatial OCR; zoom into dense regions with"
+          " crop_box=[x1,y1,x2,y2]."
+      )
+    else:
+      head = (
+          f"Inspected image {path} ({meta}) via spatial OCR (image attachment"
+          " disabled for this text-only endpoint; zoom into dense regions with"
+          " crop_box=[x1,y1,x2,y2] for sharper upscaled OCR)."
+      )
+    return f"{head}\n\n{ocr_text}" if ocr_text else head
 
   async def render_pdf_page(
       self,
@@ -1948,7 +2025,7 @@ class Agent:
       max_size: int = IMAGE_MAX_SIZE,
       extract_text: bool = True,
   ) -> str:
-    """Renders one PDF page to PNG (with optional crop zoom) and extracts text."""
+    """Renders one PDF page to PNG (with optional crop zoom), OCR, and text."""
     if fitz is None or PILImage is None:
       return "error: PyMuPDF/Pillow is not installed in the harness environment"
     resolved = self.path(path)
@@ -1974,21 +2051,34 @@ class Agent:
       pix = pdf_page.get_pixmap(dpi=render_dpi, alpha=False)
       img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
       data_url, meta = _encode_pil_image(img, crop_box=crop_box, max_size=max_size)
-      text_block = ""
+      extracted = ""
       if extract_text:
         extracted = (pdf_page.get_text("text") or "").strip()
-        if extracted:
-          text_block = f"\n\nExtracted text (page {pno}/{total_pages}):\n{clip(extracted, 10000)}"
-        else:
-          text_block = f"\n\n(No selectable text on page {pno}/{total_pages}; inspect the rendered image.)"
+      ocr_text = ""
+      if not extracted or crop_box is not None or not ATTACH_IMAGES:
+        ocr_text = await asyncio.to_thread(_run_spatial_ocr, img, crop_box)
+      text_block = (
+          f"\n\nExtracted PDF text (page {pno}/{total_pages}):\n{clip(extracted, 10000)}"
+          if extracted
+          else f"\n\n(No selectable PDF text on page {pno}/{total_pages}.)"
+      )
+      if ocr_text:
+        text_block += f"\n\n{ocr_text}"
     finally:
       doc.close()
     label = f"{path}#p{pno}/{total_pages}" + (f" crop={crop_box}" if crop_box else "")
-    self.pending_images.append((label, data_url))
-    return (
-        f"Rendered PDF {path} page {pno}/{total_pages} at {render_dpi} DPI"
-        f" ({meta}). Attached below as image.{text_block}"
-    )
+    if ATTACH_IMAGES:
+      self.pending_images.append((label, data_url))
+      head = (
+          f"Rendered PDF {path} page {pno}/{total_pages} at {render_dpi} DPI"
+          f" ({meta}). Attached below as image."
+      )
+    else:
+      head = (
+          f"Rendered PDF {path} page {pno}/{total_pages} at {render_dpi} DPI"
+          f" ({meta}) via text + spatial OCR."
+      )
+    return f"{head}{text_block}"
 
   async def write_file(
       self, path: str, content: str, append: bool = False
