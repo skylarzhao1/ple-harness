@@ -48,9 +48,12 @@ except ImportError:
   PILImage = None
 
 try:
-  import fitz  # PyMuPDF  # type: ignore[import-not-found]
+  import pymupdf as fitz  # type: ignore[import-not-found]
 except ImportError:
-  fitz = None
+  try:
+    import fitz  # PyMuPDF  # type: ignore[import-not-found]
+  except ImportError:
+    fitz = None
 
 try:
   import numpy as np  # type: ignore[import-not-found]
@@ -184,28 +187,40 @@ elevation callouts, title blocks, and keyed notes using normalized crop_box=[x1,
 /tmp/work_notes.md (NEVER write scratch files inside deliverable output directories).
 4. CODE-VERIFIED MATH & UNITS: Compute all engineering values with Python scripts rather than mental math. Explicitly \
 verify physical units at every boundary (e.g., mm vs m, kN vs N, kW vs BTU/h, imperial vs SI).
-5. DELIVER EARLY & SELF-TEST: Create every deliverable at the exact path, filename, and format requested (produce \
-docx/xlsx/pdf/ifc/zip with Python libraries). When the task specifies checks, schema validators (e.g. express_rules), \
-runtime limits, clash/clearance rules, or formatting constraints, write and run your own verification script in bash \
-to test your deliverables thoroughly before finishing.
+5. ROUND-TRIP ARTIFACT VERIFICATION & OPTIMIZATION: Never trust in-memory script variables alone—ALWAYS re-open and \
+audit the actual serialized deliverable written to disk using independent parsers:
+   - For 3D CAD/BIM (.ifc): run schema validation with express_rules=True, then extract REALIZED world-space 3D \
+geometry via ifcopenshell.geom (remember ifcopenshell.geom returns metres!) and check EVERY pair of solid elements \
+(equipment vs floor/slab/columns, segment vs segment within the same service, cross-service clearances, headroom, \
+and connectivity). Avoid redundant zig-zag segments and keep routed lengths/costs near optimal.
+   - For spreadsheets/docs/archives (.xlsx/.docx/.pdf/.zip): re-open/unpack the saved file, evaluate formulas or \
+inspect rendered pages, and verify zero broken references or missing deliverables.
 6. TIME BUDGET: You have about {minutes} minutes in total; remaining time is shown after tool outputs.
 
 When the work is fully verified, answer without calling a tool: a concise summary of every delivered file path and \
 the key verified results. That answer is graded together with your files."""
 
-VERIFY_PROMPT = """[PRE-COMPLETION VERIFICATION GATE — round {round_num}/{max_rounds}]
-Before finishing, perform an independent engineering audit of your work using your tools:
-1. DELIVERABLES & CLEANLINESS: Verify with bash that EVERY required deliverable path from the prompt exists, is \
-non-empty, is valid/readable, and contains NO stray scratch/debug files inside output folders.
-2. EXECUTION & SCHEMA / GEOMETRY / CODE CHECKS: If you wrote a script or generated structured artifacts (e.g. .py, \
-.ifc, .xlsx, .pdf, .zip), run a fresh end-to-end test right now in bash (confirm exit code 0, runtime within limits, \
-schema validation such as express_rules=True if applicable, zero hard clashes/clearances/connectivity/code rules, or \
-spreadsheet formula integrity).
-3. DRAWING & UNIT CROSS-CHECK: Double-check critical numbers, schedules, elevations, notes, and unit conversions \
-against ALL input files (use view_image/render_pdf_page with crop_box if anything might have been misread).
+VERIFY_PROMPT = """[PRE-COMPLETION ROUND-TRIP ARTIFACT AUDIT — round {round_num}/{max_rounds}]
+Before finishing, perform an independent audit by RE-READING THE ACTUAL SERIALIZED DELIVERABLE(S) FROM DISK \
+(do NOT trust in-memory Python variables from your generator script):
+1. DELIVERABLES & CLEANLINESS: Verify with bash that EVERY required deliverable path exists, is non-empty, and has NO \
+stray scratch files or __pycache__ clutter inside output folders.
+2. REALIZED ARTIFACT VALIDATION: Run your generator fresh (exit code 0, within runtime limit), then parse back the \
+actual output file from disk:
+   - If .ifc / 3D model: run `ifcopenshell.validate(..., express_rules=True)`, then use `ifcopenshell.geom` \
+(settings with `use-world-coords=True`, converting metres -> mm) to inspect the REALIZED bounding box / mesh of \
+EVERY single solid element. Verify ZERO hard clashes (>2 mm overlap) across ALL pairs—including equipment vs floor \
+slab (check extrusion direction!), same-service adjacent/corner segments, cross-service segments, and columns. Also \
+verify all clearance/separation/headroom rules AND check whether total routed length / material cost has obvious \
+waste or redundant backtracking that can be shortened cleanly.
+   - If .xlsx / .pdf / .docx / .zip / memo: re-open or unpack the saved artifact, verify zero formula errors, verify \
+all required sections/tables/attachments are present, and verify every reported number matches Python calculations \
+and unit conversions.
+3. DRAWING & CODE CROSS-CHECK: Confirm no drawing note, elevation, revision, or code clause from any input sheet \
+was missed or misread (use view_image/render_pdf_page with crop_box if uncertain).
 
-If you find ANY defect, fix it and re-test until clean. Only when everything is verified passing, respond without \
-tool calls with your final summary."""
+If ANY check fails—or if the solution can be made significantly cleaner/shorter/more accurate—fix it and re-verify \
+from disk until 100% clean. Only then respond without tool calls with your final summary."""
 
 MCP_DIRECT = """
 
