@@ -101,7 +101,9 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 KEEP_RECENT_IMAGES = int(os.environ.get("KEEP_RECENT_IMAGES", "2"))
-VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "2"))
+VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "1"))
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "65"))
+MAX_VERIFY_TURNS = int(os.environ.get("MAX_VERIFY_TURNS", "15"))
 ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") != "0"
 ENABLE_OCR = os.environ.get("ENABLE_OCR", "1") != "0"
 ATTACH_IMAGES = os.environ.get("ATTACH_IMAGES", "1") != "0"
@@ -200,27 +202,25 @@ inspect rendered pages, and verify zero broken references or missing deliverable
 When the work is fully verified, answer without calling a tool: a concise summary of every delivered file path and \
 the key verified results. That answer is graded together with your files."""
 
-VERIFY_PROMPT = """[PRE-COMPLETION ROUND-TRIP ARTIFACT AUDIT — round {round_num}/{max_rounds}]
-Before finishing, perform an independent audit by RE-READING THE ACTUAL SERIALIZED DELIVERABLE(S) FROM DISK \
-(do NOT trust in-memory Python variables from your generator script):
-1. DELIVERABLES & CLEANLINESS: Verify with bash that EVERY required deliverable path exists, is non-empty, and has NO \
-stray scratch files or __pycache__ clutter inside output folders.
-2. REALIZED ARTIFACT VALIDATION: Run your generator fresh (exit code 0, within runtime limit), then parse back the \
-actual output file from disk:
-   - If .ifc / 3D model: run `ifcopenshell.validate(..., express_rules=True)`, then use `ifcopenshell.geom` \
-(settings with `use-world-coords=True`, converting metres -> mm) to inspect the REALIZED bounding box / mesh of \
-EVERY single solid element. Verify ZERO hard clashes (>2 mm overlap) across ALL pairs—including equipment vs floor \
-slab (check extrusion direction!), same-service adjacent/corner segments, cross-service segments, and columns. Also \
-verify all clearance/separation/headroom rules AND check whether total routed length / material cost has obvious \
-waste or redundant backtracking that can be shortened cleanly.
-   - If .xlsx / .pdf / .docx / .zip / memo: re-open or unpack the saved artifact, verify zero formula errors, verify \
-all required sections/tables/attachments are present, and verify every reported number matches Python calculations \
-and unit conversions.
-3. DRAWING & CODE CROSS-CHECK: Confirm no drawing note, elevation, revision, or code clause from any input sheet \
-was missed or misread (use view_image/render_pdf_page with crop_box if uncertain).
-
-If ANY check fails—or if the solution can be made significantly cleaner/shorter/more accurate—fix it and re-verify \
-from disk until 100% clean. Only then respond without tool calls with your final summary."""
+VERIFY_PROMPT = """[PRE-COMPLETION ROUND-TRIP ARTIFACT AUDIT — round {round_num}/{max_rounds}, budget {verify_budget} turns]
+Before finishing, perform ONE thorough, unit-verified audit by RE-READING THE ACTUAL SERIALIZED DELIVERABLE(S) FROM \
+DISK (never trust in-memory generator variables):
+1. DELIVERABLES & ENTITY COVERAGE: Confirm EVERY required deliverable path exists, is non-empty, has no stray scratch \
+files or __pycache__ in output folders, and contains EVERY required entity class/service/property-set/section specified \
+in the prompt (print exact counts per required class/service from the parsed output file—never assume zero-count items \
+are present).
+2. UNIT-VERIFIED REALIZED GEOMETRY / FORMULA AUDIT: Run your generator fresh (exit code 0, within runtime limit), then \
+parse back the saved output file:
+   - FIRST print sample coordinates/values to verify the parser's units! (Crucial: `ifcopenshell.geom` returns SI \
+METRES—always multiply bounds by 1000.0 to get mm before checking `> 2.0 mm` overlap or `>= 300 mm` clearances! Never \
+accidentally check `> 2` in metres.)
+   - If .ifc / 3D model: run `ifcopenshell.validate(..., express_rules=True)`, then check EVERY solid pair in mm for \
+ZERO hard clashes (> 2.0 mm overlap—including floor slab extrusion direction, same-service adjacent joints, cross-service \
+segments, and columns), verify connectivity & coverage per service, and ensure routes are concise (avoid zig-zag waste).
+   - If .xlsx / .pdf / .docx / .zip / memo: re-open/unpack from disk, verify zero formula errors, verify all required \
+tables/units/calculations match Python scripts.
+3. DECISIVE WRAP-UP: Fix any real defects you find and re-verify ONCE from disk. Once all hard gates and compliance \
+checks pass cleanly, STOP micro-tweaking and immediately output your final summary without tool calls."""
 
 MCP_DIRECT = """
 
@@ -1081,6 +1081,8 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     self.pending_images: list[tuple[str, str]] = []
     self.verify_done = 0
+    self.verify_turns = 0
+    self.turns = 0
     self.is_long_task = False
 
   async def recon_workspace(self) -> str:
@@ -1194,6 +1196,28 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      if self.is_long_task and MAX_TURNS > 0 and self.turns >= MAX_TURNS:
+        await self.session.log(f"budget: reached MAX_TURNS={MAX_TURNS}")
+        return await self.finish(
+            f"Turn budget ({MAX_TURNS} turns) reached. Finalize and summarize"
+            " your verified deliverables now."
+        )
+      if (
+          self.is_long_task
+          and self.verify_done > 0
+          and MAX_VERIFY_TURNS > 0
+          and self.verify_turns >= MAX_VERIFY_TURNS
+      ):
+        await self.session.log(
+            f"budget: reached MAX_VERIFY_TURNS={MAX_VERIFY_TURNS}"
+        )
+        return await self.finish(
+            f"Verification budget ({MAX_VERIFY_TURNS} turns) complete. Output"
+            " your final summary now."
+        )
+      self.turns += 1
+      if self.verify_done > 0:
+        self.verify_turns += 1
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -1234,6 +1258,7 @@ class Agent:
               and (left_now is None or left_now > self.finish_margin + 300)
           ):
             self.verify_done += 1
+            self.verify_turns = 0
             await self.session.log(
                 f"verify: triggering pre-completion gate {self.verify_done}/{VERIFY_ROUNDS}"
             )
@@ -1241,7 +1266,9 @@ class Agent:
             self.messages.append({
                 "role": "user",
                 "content": VERIFY_PROMPT.format(
-                    round_num=self.verify_done, max_rounds=VERIFY_ROUNDS
+                    round_num=self.verify_done,
+                    max_rounds=VERIFY_ROUNDS,
+                    verify_budget=MAX_VERIFY_TURNS,
                 ),
             })
             continue
@@ -1274,8 +1301,13 @@ class Agent:
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
       left = self.session.time_left()
+      budget_note = ""
+      if self.is_long_task and MAX_TURNS > 0:
+        budget_note = f", turn {self.turns}/{MAX_TURNS}"
+        if self.verify_done > 0 and MAX_VERIFY_TURNS > 0:
+          budget_note += f" (verify {self.verify_turns}/{MAX_VERIFY_TURNS})"
       if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left{budget_note}]"
       if self.pending_images:
         labels = "; ".join(lbl for lbl, _ in self.pending_images)
         blocks: list[dict[str, Any]] = [{
