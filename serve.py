@@ -29,6 +29,8 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import posixpath
@@ -39,6 +41,16 @@ from typing import Any
 
 import openai
 import taskbridge
+
+try:
+  from PIL import Image as PILImage  # type: ignore[import-not-found]
+except ImportError:
+  PILImage = None
+
+try:
+  import fitz  # PyMuPDF  # type: ignore[import-not-found]
+except ImportError:
+  fitz = None
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -65,6 +77,12 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_IMAGES = int(os.environ.get("KEEP_RECENT_IMAGES", "2"))
+VERIFY_ROUNDS = int(os.environ.get("VERIFY_ROUNDS", "2"))
+ENABLE_RECON = os.environ.get("ENABLE_RECON", "1") != "0"
+IMAGE_MAX_SIZE = int(os.environ.get("IMAGE_MAX_SIZE", "1600"))
+VISUAL_TAG = "[VISUAL_INSPECTION]"
+IMAGE_EST_TOKENS = 1600
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
@@ -129,22 +147,43 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+SYSTEM = """You are an expert multidisciplinary physical-engineering agent working in a Linux container. Your tools act \
+inside it: bash (starts in {workdir}), read_file, write_file, edit_file, view_image (inspect PNG/JPG/WEBP drawings \
+and zoom into dense tables/callouts with crop_box), and render_pdf_page (render PDF pages as high-res images + text). \
+The container has no internet access.{mcp}
 
-How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+Engineering workflow:
+1. RECON & INDEX: Read the entire task specification and inspect ALL provided files before planning. Watch for \
+multiple revisions, addenda, drawing notes, schedules, and cross-referenced sheets (plan vs section vs schedule).
+2. HIGH-RES VISUAL INSPECTION: Never guess numbers, dimensions, tags, or notes from blurry full-sheet overviews. \
+First inspect a drawing sheet with view_image or render_pdf_page, then ALWAYS zoom into dense tables, bay sequences, \
+elevation callouts, title blocks, and keyed notes using normalized crop_box=[x1, y1, x2, y2].
+3. PERSISTENT NOTES: Write extracted dimensions, coordinates, elevations, code clauses, and design assumptions into \
+/tmp/work_notes.md (NEVER write scratch files inside deliverable output directories).
+4. CODE-VERIFIED MATH & UNITS: Compute all engineering values with Python scripts rather than mental math. Explicitly \
+verify physical units at every boundary (e.g., mm vs m, kN vs N, kW vs BTU/h, imperial vs SI).
+5. DELIVER EARLY & SELF-TEST: Create every deliverable at the exact path, filename, and format requested (produce \
+docx/xlsx/pdf/ifc/zip with Python libraries). When the task specifies checks, schema validators (e.g. express_rules), \
+runtime limits, clash/clearance rules, or formatting constraints, write and run your own verification script in bash \
+to test your deliverables thoroughly before finishing.
+6. TIME BUDGET: You have about {minutes} minutes in total; remaining time is shown after tool outputs.
 
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+When the work is fully verified, answer without calling a tool: a concise summary of every delivered file path and \
+the key verified results. That answer is graded together with your files."""
+
+VERIFY_PROMPT = """[PRE-COMPLETION VERIFICATION GATE — round {round_num}/{max_rounds}]
+Before finishing, perform an independent engineering audit of your work using your tools:
+1. DELIVERABLES & CLEANLINESS: Verify with bash that EVERY required deliverable path from the prompt exists, is \
+non-empty, is valid/readable, and contains NO stray scratch/debug files inside output folders.
+2. EXECUTION & SCHEMA / GEOMETRY / CODE CHECKS: If you wrote a script or generated structured artifacts (e.g. .py, \
+.ifc, .xlsx, .pdf, .zip), run a fresh end-to-end test right now in bash (confirm exit code 0, runtime within limits, \
+schema validation such as express_rules=True if applicable, zero hard clashes/clearances/connectivity/code rules, or \
+spreadsheet formula integrity).
+3. DRAWING & UNIT CROSS-CHECK: Double-check critical numbers, schedules, elevations, notes, and unit conversions \
+against ALL input files (use view_image/render_pdf_page with crop_box if anything might have been misread).
+
+If you find ANY defect, fix it and re-test until clean. Only when everything is verified passing, respond without \
+tool calls with your final summary."""
 
 MCP_DIRECT = """
 
@@ -234,6 +273,63 @@ TOOLS = [
         old_text={"type": "string"},
         new_text={"type": "string"},
         replace_all={"type": "boolean"},
+    ),
+    tool(
+        "view_image",
+        "Visually inspect an image file (PNG, JPG, WEBP, TIFF) from the task"
+        " container. Supports normalized crop_box=[x1, y1, x2, y2] in [0, 1]"
+        " to zoom into dense tables, callouts, notes, or schedules at high"
+        " resolution.",
+        ["path"],
+        path={"type": "string", "description": "Image path in the container."},
+        crop_box={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": (
+                "Optional [x1, y1, x2, y2] normalized region in [0.0, 1.0]"
+                " (e.g. [0.0, 0.0, 0.5, 0.5] for top-left quadrant)."
+            ),
+        },
+        max_size={
+            "type": "integer",
+            "description": (
+                "Optional max pixel width/height of returned image (512-2400,"
+                " default 1600)."
+            ),
+        },
+    ),
+    tool(
+        "render_pdf_page",
+        "Render a page of a PDF from the task container as a high-res image"
+        " (with optional normalized crop_box zoom) and extract its text.",
+        ["path"],
+        path={"type": "string", "description": "PDF path in the container."},
+        page={
+            "type": "integer",
+            "description": "1-based page number to render (default 1).",
+        },
+        dpi={
+            "type": "integer",
+            "description": "Render resolution in DPI (72-400, default 200).",
+        },
+        crop_box={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": (
+                "Optional [x1, y1, x2, y2] normalized region in [0.0, 1.0]"
+                " to zoom into a dense table or drawing detail."
+            ),
+        },
+        max_size={
+            "type": "integer",
+            "description": (
+                "Optional max pixel width/height (512-2400, default 1600)."
+            ),
+        },
+        extract_text={
+            "type": "boolean",
+            "description": "Also return extracted page text (default true).",
+        },
     ),
 ]
 MCP_TOOLS = [
@@ -454,6 +550,59 @@ def drop_thinking(
   return message
 
 
+def _parse_crop_box(
+    crop_box: Any, width: int, height: int
+) -> tuple[int, int, int, int] | None:
+  """Converts a normalized [x1, y1, x2, y2] crop box to pixel coordinates."""
+  if crop_box is None:
+    return None
+  if not isinstance(crop_box, (list, tuple)) or len(crop_box) != 4:
+    raise ValueError("crop_box must be a list of 4 numbers [x1, y1, x2, y2]")
+  x1, y1, x2, y2 = (float(v) for v in crop_box)
+  x1, x2 = max(0.0, min(1.0, x1)), max(0.0, min(1.0, x2))
+  y1, y2 = max(0.0, min(1.0, y1)), max(0.0, min(1.0, y2))
+  if x2 <= x1 or y2 <= y1:
+    raise ValueError("crop_box must satisfy 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1")
+  px1, py1 = int(round(x1 * width)), int(round(y1 * height))
+  px2, py2 = max(px1 + 1, int(round(x2 * width))), max(py1 + 1, int(round(y2 * height)))
+  return (px1, py1, min(width, px2), min(height, py2))
+
+
+def _encode_pil_image(
+    img: Any, crop_box: Any = None, max_size: int = IMAGE_MAX_SIZE
+) -> tuple[str, str]:
+  """Crops, resizes, and base64-encodes a PIL Image into a data URL."""
+  orig_w, orig_h = img.size
+  box = _parse_crop_box(crop_box, orig_w, orig_h)
+  if box is not None:
+    img = img.crop(box)
+  cropped_w, cropped_h = img.size
+  cap = max(512, min(2400, int(max_size or IMAGE_MAX_SIZE)))
+  if max(cropped_w, cropped_h) > cap:
+    scale = cap / float(max(cropped_w, cropped_h))
+    new_size = (max(1, int(round(cropped_w * scale))), max(1, int(round(cropped_h * scale))))
+    resample = getattr(getattr(PILImage, "Resampling", PILImage), "LANCZOS", 1)
+    img = img.resize(new_size, resample)
+  final_w, final_h = img.size
+  if img.mode not in ("RGB", "L"):
+    img = img.convert("RGB")
+  buf = io.BytesIO()
+  img.save(buf, format="PNG", optimize=True)
+  mime = "image/png"
+  raw = buf.getvalue()
+  if len(raw) > 1_800_000:
+    buf = io.BytesIO()
+    if img.mode != "RGB":
+      img = img.convert("RGB")
+    img.save(buf, format="JPEG", quality=90, optimize=True)
+    raw = buf.getvalue()
+    mime = "image/jpeg"
+  data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+  crop_desc = f" crop={list(crop_box)} ({cropped_w}x{cropped_h}px)" if box else ""
+  meta = f"orig={orig_w}x{orig_h}px{crop_desc} -> sent={final_w}x{final_h}px ({len(raw)//1024} KB)"
+  return data_url, meta
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
@@ -482,9 +631,36 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      parts = list(content)
+      last = parts[-1]
+      if isinstance(last, dict):
+        parts[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": parts}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
+
+
+def _to_responses_content(content: Any) -> Any:
+  """Converts Chat Completions multimodal content lists to Responses API items."""
+  if not isinstance(content, list):
+    return content
+  converted = []
+  for part in content:
+    if not isinstance(part, dict):
+      continue
+    ptype = part.get("type")
+    if ptype == "text":
+      converted.append({"type": "input_text", "text": part.get("text", "")})
+    elif ptype == "image_url":
+      img = part.get("image_url") or {}
+      url = img.get("url") if isinstance(img, dict) else str(img)
+      if url:
+        converted.append({"type": "input_image", "image_url": url})
+    else:
+      converted.append(part)
+  return converted
 
 
 def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -510,7 +686,10 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      items.append({
+          "role": m["role"],
+          "content": _to_responses_content(m["content"]),
+      })
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -819,6 +998,86 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.pending_images: list[tuple[str, str]] = []
+    self.verify_done = 0
+    self.is_long_task = False
+
+  async def recon_workspace(self) -> str:
+    """Runs a fast, read-only inventory of project files at task start."""
+    if not ENABLE_RECON:
+      return ""
+    cmd = (
+        "python3 - <<'PY'\n"
+        "import os, pathlib\n"
+        "roots = [os.getcwd()]\n"
+        "for extra in ('/app/files', '/filesystem'):\n"
+        "  if os.path.isdir(extra) and os.path.realpath(extra) not in {os.path.realpath(r) for r in roots}:\n"
+        "    roots.append(extra)\n"
+        "skip = {'.git', '__pycache__', '.venv', 'node_modules'}\n"
+        "rows = []\n"
+        "for root in roots:\n"
+        "  for dp, dns, fns in os.walk(root):\n"
+        "    dns[:] = sorted(d for d in dns if d not in skip)\n"
+        "    for fn in sorted(fns):\n"
+        "      p = os.path.join(dp, fn)\n"
+        "      try:\n"
+        "        sz = os.path.getsize(p)\n"
+        "      except OSError:\n"
+        "        sz = -1\n"
+        "      rows.append((p, sz))\n"
+        "      if len(rows) >= 150:\n"
+        "        break\n"
+        "    if len(rows) >= 150:\n"
+        "      break\n"
+        "if not rows:\n"
+        "  raise SystemExit(0)\n"
+        "print(f'Detected {len(rows)} file(s) (capped at 150):')\n"
+        "for p, sz in rows:\n"
+        "  print(f'  {p} ({sz} B)')\n"
+        "PY"
+    )
+    try:
+      res = await self.session.exec(cmd, 15)
+    except taskbridge.TaskError:
+      return ""
+    out = (res.get("output") or "").strip()
+    if res.get("exit_code") != 0 or not out:
+      return ""
+    return f"\n\n---\nAutomatic Read-Only Workspace Inventory:\n{clip(out, 8000)}"
+
+  def prune_old_images(self, keep: int = KEEP_RECENT_IMAGES) -> int:
+    """Replaces older base64 image user messages with text placeholders."""
+    img_indices = [
+        i
+        for i, m in enumerate(self.messages)
+        if m.get("role") == "user"
+        and isinstance(m.get("content"), list)
+        and any(
+            isinstance(p, dict) and p.get("type") == "image_url"
+            for p in m["content"]
+        )
+    ]
+    if len(img_indices) <= max(0, keep):
+      return 0
+    to_prune = img_indices[: len(img_indices) - max(0, keep)]
+    for i in to_prune:
+      parts = self.messages[i]["content"]
+      header = next(
+          (
+              p.get("text", "")
+              for p in parts
+              if isinstance(p, dict) and p.get("type") == "text"
+          ),
+          VISUAL_TAG,
+      )
+      self.messages[i] = {
+          "role": "user",
+          "content": (
+              f"{header}\n[Image bytes pruned to save context/cost; re-call"
+              " view_image or render_pdf_page if you need to re-inspect.]"
+          ),
+      }
+    return len(to_prune)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -828,6 +1087,7 @@ class Agent:
     """
     mcp = await self.connect_mcp()
     left = self.session.time_left()
+    self.is_long_task = left is None or left >= 1800
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -835,6 +1095,7 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    recon = await self.recon_workspace() if self.is_long_task else ""
     self.messages = [
         {
             "role": "system",
@@ -844,7 +1105,7 @@ class Agent:
                 minutes=int(left / 60) if left else "unlimited",
             ),
         },
-        {"role": "user", "content": self.session.instruction},
+        {"role": "user", "content": self.session.instruction + recon},
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
@@ -884,7 +1145,27 @@ class Agent:
               ),
           })
           continue
-        if visible(reply.text) or nudges >= 2:
+        if visible(reply.text):
+          left_now = self.session.time_left()
+          if (
+              self.is_long_task
+              and self.verify_done < VERIFY_ROUNDS
+              and (left_now is None or left_now > self.finish_margin + 300)
+          ):
+            self.verify_done += 1
+            await self.session.log(
+                f"verify: triggering pre-completion gate {self.verify_done}/{VERIFY_ROUNDS}"
+            )
+            nudges, head = 0, ""
+            self.messages.append({
+                "role": "user",
+                "content": VERIFY_PROMPT.format(
+                    round_num=self.verify_done, max_rounds=VERIFY_ROUNDS
+                ),
+            })
+            continue
+          return text or self.session.final_message
+        if nudges >= 2:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -896,6 +1177,7 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      self.pending_images = []
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -913,6 +1195,22 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.pending_images:
+        labels = "; ".join(lbl for lbl, _ in self.pending_images)
+        blocks: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": f"{VISUAL_TAG} Attached visual inspection image(s): {labels}",
+        }]
+        for _, data_url in self.pending_images:
+          blocks.append({
+              "type": "image_url",
+              "image_url": {"url": data_url, "detail": "high"},
+          })
+        self.messages.append({"role": "user", "content": blocks})
+        self.pending_images = []
+        pruned = self.prune_old_images(KEEP_RECENT_IMAGES)
+        if pruned:
+          await self.session.log(f"images: pruned {pruned} older image turn(s)")
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1293,21 +1591,22 @@ class Agent:
     )
 
   def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token.
-
-    Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
-
-    Returns:
-      Estimated number of tokens in `self.messages`.
-    """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+    """Estimates prompt token count, counting image blocks at IMAGE_EST_TOKENS."""
+    total_chars = 0
+    image_tokens = 0
+    for m in self.messages:
+      content = m.get("content")
+      if isinstance(content, list):
+        for p in content:
+          if isinstance(p, dict) and p.get("type") == "image_url":
+            image_tokens += IMAGE_EST_TOKENS
+          else:
+            total_chars += len(json.dumps(p))
+      else:
+        total_chars += len(
+            json.dumps({k: v for k, v in m.items() if k != "output_items"})
         )
-        // 4
-    )
+    return total_chars // 4 + image_tokens
 
   async def stream(
       self,
@@ -1525,6 +1824,8 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "view_image": self.view_image,
+          "render_pdf_page": self.render_pdf_page,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1590,6 +1891,17 @@ class Agent:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
+    lower = path.lower()
+    if lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")):
+      return (
+          f"{path} is an image file; use view_image(path={path!r}) to inspect"
+          " it visually (and pass crop_box=[x1, y1, x2, y2] to zoom in)."
+      )
+    if lower.endswith(".pdf"):
+      return (
+          f"{path} is a PDF file; use render_pdf_page(path={path!r}, page=1)"
+          " to inspect pages visually and extract text."
+      )
     data = await self.session.read_file(self.path(path))
     if b"\0" in data[:8192]:
       return (
@@ -1597,6 +1909,86 @@ class Agent:
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def view_image(
+      self,
+      path: str,
+      crop_box: list[float] | None = None,
+      max_size: int = IMAGE_MAX_SIZE,
+  ) -> str:
+    """Loads an image from the task container, optionally zooms/crops, and attaches it."""
+    if PILImage is None:
+      return "error: Pillow is not installed in the harness environment"
+    resolved = self.path(path)
+    try:
+      data = await self.session.read_file(resolved)
+    except taskbridge.TaskError as exc:
+      return (
+          f"error reading image {path}: {exc}. If the file exceeds 10 MB, crop"
+          " or downscale it to /tmp/tmp_view.png via bash first."
+      )
+    try:
+      with PILImage.open(io.BytesIO(data)) as img:
+        data_url, meta = _encode_pil_image(img, crop_box=crop_box, max_size=max_size)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      return f"error decoding image {path}: {exc}"
+    label = f"{path}" + (f" crop={crop_box}" if crop_box else "")
+    self.pending_images.append((label, data_url))
+    return (
+        f"Attached image {path} ({meta}). Inspect the attached image below;"
+        " zoom into any dense table/callout/note with crop_box=[x1,y1,x2,y2]."
+    )
+
+  async def render_pdf_page(
+      self,
+      path: str,
+      page: int = 1,
+      dpi: int = 200,
+      crop_box: list[float] | None = None,
+      max_size: int = IMAGE_MAX_SIZE,
+      extract_text: bool = True,
+  ) -> str:
+    """Renders one PDF page to PNG (with optional crop zoom) and extracts text."""
+    if fitz is None or PILImage is None:
+      return "error: PyMuPDF/Pillow is not installed in the harness environment"
+    resolved = self.path(path)
+    try:
+      data = await self.session.read_file(resolved)
+    except taskbridge.TaskError as exc:
+      return (
+          f"error reading PDF {path}: {exc}. If the PDF exceeds 10 MB, render"
+          " the desired page to /tmp/page.png via bash (pdftoppm/python) and"
+          " call view_image('/tmp/page.png')."
+      )
+    try:
+      doc = fitz.open(stream=data, filetype="pdf")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      return f"error opening PDF {path}: {exc}"
+    try:
+      total_pages = len(doc)
+      if total_pages == 0:
+        return f"error: {path} has 0 pages"
+      pno = max(1, min(total_pages, int(page)))
+      pdf_page = doc[pno - 1]
+      render_dpi = max(72, min(400, int(dpi or 200)))
+      pix = pdf_page.get_pixmap(dpi=render_dpi, alpha=False)
+      img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+      data_url, meta = _encode_pil_image(img, crop_box=crop_box, max_size=max_size)
+      text_block = ""
+      if extract_text:
+        extracted = (pdf_page.get_text("text") or "").strip()
+        if extracted:
+          text_block = f"\n\nExtracted text (page {pno}/{total_pages}):\n{clip(extracted, 10000)}"
+        else:
+          text_block = f"\n\n(No selectable text on page {pno}/{total_pages}; inspect the rendered image.)"
+    finally:
+      doc.close()
+    label = f"{path}#p{pno}/{total_pages}" + (f" crop={crop_box}" if crop_box else "")
+    self.pending_images.append((label, data_url))
+    return (
+        f"Rendered PDF {path} page {pno}/{total_pages} at {render_dpi} DPI"
+        f" ({meta}). Attached below as image.{text_block}"
+    )
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -1673,6 +2065,16 @@ class Agent:
     Returns:
       `True` if any tool results were truncated or turns were summarized.
     """
+    pruned_imgs = self.prune_old_images(keep=0 if force else KEEP_RECENT_IMAGES)
+    if pruned_imgs:
+      await self.session.log(f"context: pruned {pruned_imgs} image message(s)")
+      self.prompt_tokens = self.estimate_prompt_tokens()
+      if (
+          not force
+          or not self.context_window
+          or self.prompt_tokens <= self.compact_at()
+      ):
+        return True
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
