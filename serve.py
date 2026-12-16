@@ -176,51 +176,44 @@ client = openai.AsyncOpenAI(
 
 SYSTEM = """You are an expert multidisciplinary physical-engineering agent working in a Linux container. Your tools act \
 inside it: bash (starts in {workdir}), read_file, write_file, edit_file, view_image (inspect PNG/JPG/WEBP drawings \
-and zoom into dense tables/callouts with crop_box), and render_pdf_page (render PDF pages as high-res images + text). \
-The container has no internet access.{mcp}
+with spatial OCR and zoom with crop_box), render_pdf_page (render PDF pages + text/OCR), and audit_artifact \
+(deterministic round-trip QA auditor for .ifc, .xlsx, .zip, .pdf, and .py deliverables). The container has no \
+internet access.{mcp}
 
 Engineering workflow:
 1. RECON & INDEX: Read the entire task specification and inspect ALL provided files before planning. Watch for \
 multiple revisions, addenda, drawing notes, schedules, and cross-referenced sheets (plan vs section vs schedule).
 2. HIGH-RES VISUAL INSPECTION: Never guess numbers, dimensions, tags, or notes from blurry full-sheet overviews. \
-First inspect a drawing sheet with view_image or render_pdf_page, then ALWAYS zoom into dense tables, bay sequences, \
-elevation callouts, title blocks, and keyed notes using normalized crop_box=[x1, y1, x2, y2].
+Inspect every drawing sheet with view_image or render_pdf_page, and zoom into dense tables, bay sequences, elevation \
+callouts, title blocks, and keyed notes using normalized crop_box=[x1, y1, x2, y2].
 3. PERSISTENT NOTES: Write extracted dimensions, coordinates, elevations, code clauses, and design assumptions into \
 /tmp/work_notes.md (NEVER write scratch files inside deliverable output directories).
 4. CODE-VERIFIED MATH & UNITS: Compute all engineering values with Python scripts rather than mental math. Explicitly \
 verify physical units at every boundary (e.g., mm vs m, kN vs N, kW vs BTU/h, imperial vs SI).
-5. ROUND-TRIP ARTIFACT VERIFICATION & OPTIMIZATION: Never trust in-memory script variables alone—ALWAYS re-open and \
-audit the actual serialized deliverable written to disk using independent parsers:
-   - For 3D CAD/BIM (.ifc): run schema validation with express_rules=True, then extract REALIZED world-space 3D \
-geometry via ifcopenshell.geom (remember ifcopenshell.geom returns metres!) and check EVERY pair of solid elements \
-(equipment vs floor/slab/columns, segment vs segment within the same service, cross-service clearances, headroom, \
-and connectivity). Avoid redundant zig-zag segments and keep routed lengths/costs near optimal.
-   - For spreadsheets/docs/archives (.xlsx/.docx/.pdf/.zip): re-open/unpack the saved file, evaluate formulas or \
-inspect rendered pages, and verify zero broken references or missing deliverables.
-6. TIME BUDGET: You have about {minutes} minutes in total; remaining time is shown after tool outputs.
+5. DETERMINISTIC ROUND-TRIP ARTIFACT QA: ALWAYS call `audit_artifact(path)` on EVERY generated deliverable (.ifc, \
+.xlsx, .zip, .pdf, .py) before finishing! Fix 100% of schema violations, non-tessellatable (`no_body`) or \
+`zero_volume` solids, >2 mm hard clashes, missing required element classes/services, or spreadsheet formula errors \
+reported by `audit_artifact`. Avoid redundant zig-zag geometry and keep routed lengths/costs concise.
+6. BUDGET & PACING: You have about {minutes} minutes and a finite turn budget (shown after tool outputs). Build a \
+complete working deliverable early, audit it with `audit_artifact`, fix all defects decisively, and finish cleanly.
 
 When the work is fully verified, answer without calling a tool: a concise summary of every delivered file path and \
 the key verified results. That answer is graded together with your files."""
 
 VERIFY_PROMPT = """[PRE-COMPLETION ROUND-TRIP ARTIFACT AUDIT — round {round_num}/{max_rounds}, budget {verify_budget} turns]
-Before finishing, perform ONE thorough, unit-verified audit by RE-READING THE ACTUAL SERIALIZED DELIVERABLE(S) FROM \
-DISK (never trust in-memory generator variables):
-1. DELIVERABLES & ENTITY COVERAGE: Confirm EVERY required deliverable path exists, is non-empty, has no stray scratch \
-files or __pycache__ in output folders, and contains EVERY required entity class/service/property-set/section specified \
-in the prompt (print exact counts per required class/service from the parsed output file—never assume zero-count items \
-are present).
-2. UNIT-VERIFIED REALIZED GEOMETRY / FORMULA AUDIT: Run your generator fresh (exit code 0, within runtime limit), then \
-parse back the saved output file:
-   - FIRST print sample coordinates/values to verify the parser's units! (Crucial: `ifcopenshell.geom` returns SI \
-METRES—always multiply bounds by 1000.0 to get mm before checking `> 2.0 mm` overlap or `>= 300 mm` clearances! Never \
-accidentally check `> 2` in metres.)
-   - If .ifc / 3D model: run `ifcopenshell.validate(..., express_rules=True)`, then check EVERY solid pair in mm for \
-ZERO hard clashes (> 2.0 mm overlap—including floor slab extrusion direction, same-service adjacent joints, cross-service \
-segments, and columns), verify connectivity & coverage per service, and ensure routes are concise (avoid zig-zag waste).
-   - If .xlsx / .pdf / .docx / .zip / memo: re-open/unpack from disk, verify zero formula errors, verify all required \
-tables/units/calculations match Python scripts.
-3. DECISIVE WRAP-UP: Fix any real defects you find and re-verify ONCE from disk. Once all hard gates and compliance \
-checks pass cleanly, STOP micro-tweaking and immediately output your final summary without tool calls."""
+Before finishing, perform ONE decisive round-trip audit on the ACTUAL DELIVERABLE(S) ON DISK:
+1. CLEANLINESS & PATHS: Confirm with bash that EVERY required deliverable path exists, is non-empty, and has NO stray \
+scratch files or __pycache__ inside output folders.
+2. MANDATORY `audit_artifact` CALL: Re-run any generator script fresh (exit code 0, within runtime limit), then call \
+`audit_artifact(path)` on EVERY produced deliverable (.ifc, .xlsx, .zip, .pdf, .py):
+   - For `.ifc`: confirm ZERO schema/EXPRESS violations, ZERO `no_body` / `zero_volume` products, EVERY required \
+entity class/service/property-set present with expected count, and ZERO hard clashes (> 2.0 mm in mm)! Also check \
+connectivity, clearance rules, and that routes/layouts are concise without obvious waste.
+   - For `.xlsx` / `.zip` / `.pdf` / `.py`: confirm zero formula errors, zero corrupt/empty entries, and exact match \
+to Python calculations & unit conversions.
+3. DECISIVE WRAP-UP: If `audit_artifact` or your constraint checks reveal ANY defect, fix it and re-run \
+`audit_artifact` until 100% clean. Once all gates pass cleanly, STOP micro-tweaking and output your final summary \
+without tool calls."""
 
 MCP_DIRECT = """
 
@@ -366,6 +359,25 @@ TOOLS = [
         extract_text={
             "type": "boolean",
             "description": "Also return extracted page text (default true).",
+        },
+    ),
+    tool(
+        "audit_artifact",
+        "Run a deterministic, unit-safe round-trip QA audit on a saved"
+        " deliverable (.ifc, .xlsx, .zip, .pdf, or .py) inside the task"
+        " container. For .ifc files: validates express_rules=True, tessellates"
+        " every product to catch no_body / zero_volume defects, prints element"
+        " counts by class/ObjectType, and checks all solid pairs for hard"
+        " clashes (> clash_tolerance_mm in mm). For .xlsx/.zip/.pdf/.py:"
+        " checks formula errors, archive integrity, pages, and syntax.",
+        ["path"],
+        path={"type": "string", "description": "Deliverable path in container."},
+        clash_tolerance_mm={
+            "type": "number",
+            "description": (
+                "Hard-clash overlap threshold in mm for .ifc files (default"
+                " 2.0)."
+            ),
         },
     ),
 ]
@@ -1939,6 +1951,7 @@ class Agent:
           "edit_file": self.edit_file,
           "view_image": self.view_image,
           "render_pdf_page": self.render_pdf_page,
+          "audit_artifact": self.audit_artifact,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -2126,6 +2139,188 @@ class Agent:
           f" ({meta}) via text + spatial OCR."
       )
     return f"{head}{text_block}"
+
+  async def audit_artifact(
+      self, path: str, clash_tolerance_mm: float = 2.0
+  ) -> str:
+    """Runs deterministic round-trip QA checks on a serialized deliverable."""
+    resolved = self.path(path)
+    lower = resolved.lower()
+    tol = float(clash_tolerance_mm if clash_tolerance_mm is not None else 2.0)
+
+    if lower.endswith(".pdf"):
+      if fitz is None:
+        return "error: PyMuPDF not available in harness environment"
+      try:
+        data = await self.session.read_file(resolved)
+        doc = fitz.open(stream=data, filetype="pdf")
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        return f"PDF AUDIT FAIL ({path}): {exc}"
+      try:
+        n = len(doc)
+        blank = [i + 1 for i in range(n) if not (doc[i].get_text("text") or "").strip() and len(doc[i].get_images()) == 0]
+        return (
+            f"PDF AUDIT ({path}): {len(data)} bytes, {n} page(s), "
+            f"blank_pages={blank}"
+        )
+      finally:
+        doc.close()
+
+    # Run format-specific deterministic audit inside the task container so we
+    # use the exact installed libraries (e.g., ifcopenshell==0.8.4, openpyxl).
+    audit_script = f"""python3 - {json.dumps(resolved)} {tol!r} <<'PY'
+import collections, json, os, py_compile, sys, zipfile
+
+path = sys.argv[1]
+tol_mm = float(sys.argv[2])
+if not os.path.isfile(path):
+    print(f"AUDIT FAIL: file not found: {{path}}")
+    sys.exit(0)
+size = os.path.getsize(path)
+print(f"FILE: {{path}} ({{size}} bytes)")
+if size == 0:
+    print("AUDIT FAIL: file is empty (0 bytes)")
+    sys.exit(0)
+
+low = path.lower()
+if low.endswith(".py"):
+    try:
+        py_compile.compile(path, doraise=True)
+        print("PY SYNTAX: OK")
+    except Exception as e:
+        print(f"PY SYNTAX FAIL: {{e}}")
+
+elif low.endswith(".zip"):
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            bad = zf.testzip()
+            infos = zf.infolist()
+            print(f"ZIP INTEGRITY: {{'OK' if bad is None else 'CORRUPT: ' + str(bad)}} ({{len(infos)}} entries)")
+            empty = [i.filename for i in infos if not i.is_dir() and i.file_size == 0]
+            if empty:
+                print(f"WARNING zero-byte entries: {{empty[:20]}}")
+            for i in infos[:60]:
+                print(f"  {{i.filename}} ({{i.file_size}} B)")
+    except Exception as e:
+        print(f"ZIP AUDIT FAIL: {{e}}")
+
+elif low.endswith(".xlsx"):
+    try:
+        import openpyxl
+        wb_f = openpyxl.load_workbook(path, data_only=False)
+        wb_v = openpyxl.load_workbook(path, data_only=True)
+        err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+        errs, uncached = [], []
+        print(f"XLSX SHEETS ({{len(wb_f.sheetnames)}}): {{wb_f.sheetnames}}")
+        for sname in wb_f.sheetnames:
+            ws_f, ws_v = wb_f[sname], wb_v[sname]
+            print(f"  {{sname}}: {{ws_f.max_row}} rows x {{ws_f.max_column}} cols")
+            for r in range(1, ws_f.max_row + 1):
+                for c in range(1, ws_f.max_column + 1):
+                    vf = ws_f.cell(r, c).value
+                    vv = ws_v.cell(r, c).value
+                    for val in (vf, vv):
+                        if isinstance(val, str) and any(t in val for t in err_tokens):
+                            errs.append(f"{{sname}}!R{{r}}C{{c}}={{val!r}}")
+                    if isinstance(vf, str) and vf.startswith("=") and vv is None:
+                        uncached.append(f"{{sname}}!R{{r}}C{{c}}")
+        print(f"FORMULA_ERRORS ({{len(errs)}}): {{errs[:20]}}")
+        if uncached:
+            print(f"UNCACHED_FORMULAS ({{len(uncached)}}): {{uncached[:15]}} (run LibreOffice --headless --convert-to xlsx if cached values are required)")
+    except Exception as e:
+        print(f"XLSX AUDIT FAIL: {{e}}")
+
+elif low.endswith(".ifc"):
+    import numpy as np
+    import ifcopenshell, ifcopenshell.geom, ifcopenshell.validate
+    model = ifcopenshell.open(path)
+    print(f"IFC SCHEMA: {{model.schema}}")
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(model, logger, express_rules=True)
+    msgs = [str(s.get("message", s)) for s in logger.statements]
+    print(f"EXPRESS_RULES_VIOLATIONS: {{len(msgs)}}")
+    for m in msgs[:12]:
+        print(f"  [SCHEMA] {{m[:220]}}")
+
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+
+    counts = collections.Counter()
+    no_body, zero_vol, solids = [], [], []
+    for elem in model.by_type("IfcProduct"):
+        if elem.is_a("IfcOpeningElement") or elem.is_a("IfcAnnotation") or elem.is_a("IfcGrid"):
+            continue
+        rep = getattr(elem, "Representation", None)
+        otype = getattr(elem, "ObjectType", None) or ""
+        ptype = getattr(elem, "PredefinedType", None) or ""
+        name = getattr(elem, "Name", None) or f"#{{elem.id()}}"
+        key = f"{{elem.is_a()}}/{{ptype}}/{{otype}}"
+        counts[key] += 1
+        if rep is None:
+            continue
+        try:
+            shape = ifcopenshell.geom.create_shape(settings, elem)
+            verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3) * 1000.0
+            faces = np.asarray(shape.geometry.faces, dtype=np.int64).reshape(-1, 3)
+            if len(verts) == 0 or len(faces) == 0:
+                no_body.append(f"#{{elem.id()}} {{elem.is_a()}} {{name!r}} (empty mesh)")
+                continue
+            v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+            vol = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0))
+            if vol < 1.0:
+                zero_vol.append(f"#{{elem.id()}} {{elem.is_a()}} {{name!r}} (vol={{vol:.3f}} mm3)")
+            mn = verts.min(axis=0)
+            mx = verts.max(axis=0)
+            solids.append((elem.id(), elem.is_a(), str(name), str(otype), mn, mx, vol))
+        except Exception as e:
+            no_body.append(f"#{{elem.id()}} {{elem.is_a()}} {{name!r}} ({{str(e)[:120]}})")
+
+    print(f"ENTITY_COUNTS ({{sum(counts.values())}} products, {{len(solids)}} valid solids):")
+    for k, v in counts.most_common(30):
+        print(f"  {{v:4d}}x {{k}}")
+    print(f"NO_BODY_ERRORS: {{len(no_body)}}")
+    for x in no_body[:15]:
+        print(f"  [NO_BODY] {{x}}")
+    print(f"ZERO_VOLUME_ERRORS: {{len(zero_vol)}}")
+    for x in zero_vol[:15]:
+        print(f"  [ZERO_VOL] {{x}}")
+
+    if solids:
+        mins = np.array([s[4] for s in solids])
+        maxs = np.array([s[5] for s in solids])
+        print(f"WORLD_BOUNDS_MM: X=[{{mins[:,0].min():.1f}}, {{maxs[:,0].max():.1f}}] Y=[{{mins[:,1].min():.1f}}, {{maxs[:,1].max():.1f}}] Z=[{{mins[:,2].min():.1f}}, {{maxs[:,2].max():.1f}}]")
+        # Exact pairwise AABB clash check in mm
+        n = len(solids)
+        clashes = []
+        pair_counts = collections.Counter()
+        for i in range(n):
+            ov = np.minimum(maxs[i], maxs[i+1:]) - np.maximum(mins[i], mins[i+1:])
+            hits = np.where((ov[:, 0] > tol_mm) & (ov[:, 1] > tol_mm) & (ov[:, 2] > tol_mm))[0]
+            for off in hits:
+                j = i + 1 + int(off)
+                si, sj = solids[i], solids[j]
+                ox, oy, oz = ov[off]
+                pair_counts[tuple(sorted((si[1], sj[1])))] += 1
+                if len(clashes) < 35:
+                    clashes.append(
+                        f"{{si[2]}}({{si[1]}}) x {{sj[2]}}({{sj[1]}}): "
+                        f"overlap={{ox:.1f}}x{{oy:.1f}}x{{oz:.1f}}mm "
+                        f"[Z:{{si[4][2]:.0f}}..{{si[5][2]:.0f}} vs {{sj[4][2]:.0f}}..{{sj[5][2]:.0f}}]"
+                    )
+        total_clashes = sum(pair_counts.values())
+        print(f"AABB_CLASHES_GT_{{tol_mm}}MM: {{total_clashes}}")
+        for k, v in pair_counts.most_common(12):
+            print(f"  {{v:4d}}x {{k}}")
+        for c in clashes[:25]:
+            print(f"  [CLASH] {{c}}")
+else:
+    print(f"AUDIT: generic file exists and is non-empty ({{size}} bytes)")
+PY"""
+    res = await self.session.exec(audit_script, 120)
+    return (
+        f"audit_artifact exit={res['exit_code']}\n"
+        f"{res['output'] or '(no output)'}"
+    )
 
   async def write_file(
       self, path: str, content: str, append: bool = False
