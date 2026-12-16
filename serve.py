@@ -30,13 +30,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import io
 import json
 import os
 import posixpath
 import re
 import sys
+import tempfile
 import types
+import zipfile
 from typing import Any
 
 import openai
@@ -597,6 +600,211 @@ def drop_thinking(
         "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
     }
   return message
+
+
+def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
+  """Runs deterministic round-trip QA in the serve container (no task deps)."""
+  size = len(data)
+  out = [f"FILE: {path} ({size} bytes)"]
+  if size == 0:
+    return out[0] + "\nAUDIT FAIL: file is empty (0 bytes)"
+  low = path.lower()
+
+  if low.endswith(".pdf"):
+    if fitz is None:
+      return out[0] + "\nerror: PyMuPDF not available"
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+      n = len(doc)
+      blank = [
+          i + 1
+          for i in range(n)
+          if not (doc[i].get_text("text") or "").strip()
+          and len(doc[i].get_images()) == 0
+      ]
+      out.append(f"PDF PAGES: {n}, blank_pages={blank}")
+    finally:
+      doc.close()
+    return "\n".join(out)
+
+  if low.endswith(".zip"):
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+      bad = zf.testzip()
+      infos = zf.infolist()
+      out.append(
+          f"ZIP INTEGRITY: {'OK' if bad is None else 'CORRUPT: ' + str(bad)}"
+          f" ({len(infos)} entries)"
+      )
+      empty = [i.filename for i in infos if not i.is_dir() and i.file_size == 0]
+      if empty:
+        out.append(f"WARNING zero-byte entries: {empty[:20]}")
+      for i in infos[:60]:
+        out.append(f"  {i.filename} ({i.file_size} B)")
+    return "\n".join(out)
+
+  if low.endswith(".xlsx"):
+    import openpyxl  # type: ignore[import-not-found]
+    wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False)
+    wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+    err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+    errs, uncached = [], []
+    out.append(f"XLSX SHEETS ({len(wb_f.sheetnames)}): {wb_f.sheetnames}")
+    for sname in wb_f.sheetnames:
+      ws_f, ws_v = wb_f[sname], wb_v[sname]
+      out.append(f"  {sname}: {ws_f.max_row} rows x {ws_f.max_column} cols")
+      for r in range(1, ws_f.max_row + 1):
+        for c in range(1, ws_f.max_column + 1):
+          vf = ws_f.cell(r, c).value
+          vv = ws_v.cell(r, c).value
+          for val in (vf, vv):
+            if isinstance(val, str) and any(t in val for t in err_tokens):
+              errs.append(f"{sname}!R{r}C{c}={val!r}")
+          if isinstance(vf, str) and vf.startswith("=") and vv is None:
+            uncached.append(f"{sname}!R{r}C{c}")
+    out.append(f"FORMULA_ERRORS ({len(errs)}): {errs[:20]}")
+    if uncached:
+      out.append(
+          f"UNCACHED_FORMULAS ({len(uncached)}): {uncached[:15]} (re-save with"
+          " LibreOffice --headless --convert-to xlsx if cached values needed)"
+      )
+    return "\n".join(out)
+
+  if low.endswith(".ifc"):
+    import ifcopenshell  # type: ignore[import-not-found]
+    import ifcopenshell.geom  # type: ignore[import-not-found]
+    import ifcopenshell.validate  # type: ignore[import-not-found]
+    with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tf:
+      tf.write(data)
+      tmp_ifc = tf.name
+    try:
+      model = ifcopenshell.open(tmp_ifc)
+      out.append(f"IFC SCHEMA: {model.schema}")
+      logger = ifcopenshell.validate.json_logger()
+      ifcopenshell.validate.validate(model, logger, express_rules=True)
+      msgs = [str(s.get("message", s)) for s in logger.statements]
+      out.append(f"EXPRESS_RULES_VIOLATIONS: {len(msgs)}")
+      for m in msgs[:12]:
+        out.append(f"  [SCHEMA] {m[:220]}")
+
+      settings = ifcopenshell.geom.settings()
+      settings.set("use-world-coords", True)
+
+      counts = collections.Counter()
+      no_body, zero_vol, solids = [], [], []
+      for elem in model.by_type("IfcProduct"):
+        if (
+            elem.is_a("IfcOpeningElement")
+            or elem.is_a("IfcAnnotation")
+            or elem.is_a("IfcGrid")
+        ):
+          continue
+        rep = getattr(elem, "Representation", None)
+        otype = getattr(elem, "ObjectType", None) or ""
+        ptype = getattr(elem, "PredefinedType", None) or ""
+        name = getattr(elem, "Name", None) or f"#{elem.id()}"
+        key = f"{elem.is_a()}/{ptype}/{otype}"
+        counts[key] += 1
+        if rep is None:
+          continue
+        try:
+          shape = ifcopenshell.geom.create_shape(settings, elem)
+          verts = (
+              np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+              * 1000.0
+          )
+          faces = np.asarray(shape.geometry.faces, dtype=np.int64).reshape(
+              -1, 3
+          )
+          if len(verts) == 0 or len(faces) == 0:
+            no_body.append(f"#{elem.id()} {elem.is_a()} {name!r} (empty mesh)")
+            continue
+          v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+          vol = abs(
+              float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+          )
+          if vol < 1.0:
+            zero_vol.append(
+                f"#{elem.id()} {elem.is_a()} {name!r} (vol={vol:.3f} mm3)"
+            )
+          mn = verts.min(axis=0)
+          mx = verts.max(axis=0)
+          solids.append(
+              (elem.id(), elem.is_a(), str(name), str(otype), mn, mx, vol)
+          )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+          no_body.append(
+              f"#{elem.id()} {elem.is_a()} {name!r} ({str(e)[:120]})"
+          )
+
+      out.append(
+          f"ENTITY_COUNTS ({sum(counts.values())} products, {len(solids)} valid"
+          " solids):"
+      )
+      for k, v in counts.most_common(30):
+        out.append(f"  {v:4d}x {k}")
+      out.append(f"NO_BODY_ERRORS: {len(no_body)}")
+      for x in no_body[:15]:
+        out.append(f"  [NO_BODY] {x}")
+      out.append(f"ZERO_VOLUME_ERRORS: {len(zero_vol)}")
+      for x in zero_vol[:15]:
+        out.append(f"  [ZERO_VOL] {x}")
+
+      total_clashes = 0
+      if solids:
+        mins = np.array([s[4] for s in solids])
+        maxs = np.array([s[5] for s in solids])
+        out.append(
+            f"WORLD_BOUNDS_MM: X=[{mins[:,0].min():.1f}, {maxs[:,0].max():.1f}]"
+            f" Y=[{mins[:,1].min():.1f}, {maxs[:,1].max():.1f}]"
+            f" Z=[{mins[:,2].min():.1f}, {maxs[:,2].max():.1f}]"
+        )
+        n = len(solids)
+        clashes = []
+        pair_counts = collections.Counter()
+        for i in range(n):
+          ov = np.minimum(maxs[i], maxs[i + 1 :]) - np.maximum(
+              mins[i], mins[i + 1 :]
+          )
+          hits = np.where(
+              (ov[:, 0] > tol_mm) & (ov[:, 1] > tol_mm) & (ov[:, 2] > tol_mm)
+          )[0]
+          for off in hits:
+            j = i + 1 + int(off)
+            si, sj = solids[i], solids[j]
+            ox, oy, oz = ov[off]
+            pair_counts[tuple(sorted((si[1], sj[1])))] += 1
+            if len(clashes) < 35:
+              clashes.append(
+                  f"{si[2]}({si[1]}) x {sj[2]}({sj[1]}): "
+                  f"overlap={ox:.1f}x{oy:.1f}x{oz:.1f}mm "
+                  f"[Z:{si[4][2]:.0f}..{si[5][2]:.0f} vs"
+                  f" {sj[4][2]:.0f}..{sj[5][2]:.0f}]"
+              )
+        total_clashes = sum(pair_counts.values())
+        out.append(f"AABB_CLASHES_GT_{tol_mm}MM: {total_clashes}")
+        for k, v in pair_counts.most_common(12):
+          out.append(f"  {v:4d}x {k}")
+        for c in clashes[:25]:
+          out.append(f"  [CLASH] {c}")
+      if msgs or no_body or zero_vol or total_clashes:
+        out.append(
+            "ACTION: Fix ALL reported schema/no_body/zero_volume/clash groups"
+            " together in ONE clean edit, then re-run audit_artifact until"
+            " 0 errors and 0 clashes."
+        )
+      else:
+        out.append(
+            "IFC_AUDIT_PASS: 0 schema errors, 0 no_body, 0 zero_volume, 0"
+            f" clashes > {tol_mm}mm!"
+        )
+    finally:
+      try:
+        os.unlink(tmp_ifc)
+      except OSError:
+        pass
+    return "\n".join(out)
+
+  return out[0] + f"\nAUDIT: generic file exists and is non-empty ({size} bytes)"
 
 
 def _parse_crop_box(
@@ -2148,26 +2356,18 @@ class Agent:
     lower = resolved.lower()
     tol = float(clash_tolerance_mm if clash_tolerance_mm is not None else 2.0)
 
-    if lower.endswith(".pdf"):
-      if fitz is None:
-        return "error: PyMuPDF not available in harness environment"
+    if lower.endswith((".ifc", ".xlsx", ".zip", ".pdf")):
       try:
         data = await self.session.read_file(resolved)
-        doc = fitz.open(stream=data, filetype="pdf")
+        return await asyncio.to_thread(_audit_local_bytes, resolved, data, tol)
+      except taskbridge.TaskError as exc:
+        if "10" not in str(exc) and "large" not in str(exc).lower():
+          return f"AUDIT FAIL ({path}): {exc}"
+        # Fall through to container-side execution only for >10 MB files.
       except Exception as exc:  # pylint: disable=broad-exception-caught
-        return f"PDF AUDIT FAIL ({path}): {exc}"
-      try:
-        n = len(doc)
-        blank = [i + 1 for i in range(n) if not (doc[i].get_text("text") or "").strip() and len(doc[i].get_images()) == 0]
-        return (
-            f"PDF AUDIT ({path}): {len(data)} bytes, {n} page(s), "
-            f"blank_pages={blank}"
-        )
-      finally:
-        doc.close()
+        return f"AUDIT FAIL ({path}): {type(exc).__name__}: {exc}"
 
-    # Run format-specific deterministic audit inside the task container so we
-    # use the exact installed libraries (e.g., ifcopenshell==0.8.4, openpyxl).
+    # Fallback / .py syntax check inside the task container.
     audit_script = f"""python3 - {json.dumps(resolved)} {tol!r} <<'PY'
 import collections, json, os, py_compile, sys, zipfile
 
