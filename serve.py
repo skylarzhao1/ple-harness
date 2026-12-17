@@ -679,9 +679,13 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
     try:
       model = ifcopenshell.open(tmp_ifc)
       out.append(f"IFC SCHEMA: {model.schema}")
-      logger = ifcopenshell.validate.json_logger()
-      ifcopenshell.validate.validate(model, logger, express_rules=True)
-      msgs = [str(s.get("message", s)) for s in logger.statements]
+      msgs = []
+      try:
+        logger = ifcopenshell.validate.json_logger()
+        ifcopenshell.validate.validate(model, logger, express_rules=True)
+        msgs = [str(s.get("message", s)) for s in logger.statements]
+      except Exception as ve:  # pylint: disable=broad-exception-caught
+        msgs = [f"EXPRESS validator raised {type(ve).__name__}: {str(ve)[:220]}"]
       out.append(f"EXPRESS_RULES_VIOLATIONS: {len(msgs)}")
       for m in msgs[:12]:
         out.append(f"  [SCHEMA] {m[:220]}")
