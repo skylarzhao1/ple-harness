@@ -210,8 +210,10 @@ scratch files or __pycache__ inside output folders.
 2. MANDATORY `audit_artifact` CALL: Re-run any generator script fresh (exit code 0, within runtime limit), then call \
 `audit_artifact(path)` on EVERY produced deliverable (.ifc, .xlsx, .zip, .pdf, .py):
    - For `.ifc`: confirm ZERO schema/EXPRESS violations, ZERO `no_body` / `zero_volume` products, EVERY required \
-entity class/service/property-set present with expected count, and ZERO hard clashes (> 2.0 mm in mm)! Also check \
-connectivity, clearance rules, and that routes/layouts are concise without obvious waste.
+entity class/service/property-set present with expected count, ZERO hard clashes (> 2.0 mm in mm), and ZERO \
+`DISCONNECTED_NETWORK` gaps (> 250 mm) for distribution segments! If the model also encodes 2D roads/networks as JSON \
+or property-set polylines (not 3D solids), run a Python 2D segment-vs-footprint intersection check to verify zero \
+crossings. Also check clearance rules and concise route lengths.
    - For `.xlsx` / `.zip` / `.pdf` / `.py`: confirm zero formula errors, zero corrupt/empty entries, and exact match \
 to Python calculations & unit conversions.
 3. DECISIVE WRAP-UP: If `audit_artifact` or your constraint checks reveal ANY defect, fix it and re-run \
@@ -790,16 +792,66 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
           out.append(f"  {v:4d}x {k}")
         for c in clashes[:25]:
           out.append(f"  [CLASH] {c}")
-      if msgs or no_body or zero_vol or total_clashes:
+
+      # General connected-components audit for IFC distribution segment networks
+      net_classes = (
+          "IfcCableCarrierSegment",
+          "IfcCableSegment",
+          "IfcPipeSegment",
+          "IfcDuctSegment",
+      )
+      disconn_count = 0
+      joint_tol = 250.0
+      for nc in net_classes:
+        segs = [s for s in solids if s[1] == nc]
+        if len(segs) < 2:
+          continue
+        parent = list(range(len(segs)))
+        def find(x):
+          while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+          return x
+        for i in range(len(segs)):
+          for j in range(i + 1, len(segs)):
+            gap = np.maximum(0.0, np.maximum(segs[i][4], segs[j][4]) - np.minimum(segs[i][5], segs[j][5]))
+            if float(np.linalg.norm(gap)) <= joint_tol:
+              ri, rj = find(i), find(j)
+              if ri != rj:
+                parent[ri] = rj
+        comps = collections.defaultdict(list)
+        for i in range(len(segs)):
+          comps[find(i)].append(i)
+        if len(comps) > 1:
+          disconn_count += 1
+          sizes = sorted((len(v) for v in comps.values()), reverse=True)
+          # Find closest gap between the largest component and any other component
+          comp_list = sorted(comps.values(), key=len, reverse=True)
+          best_gap, best_pair = 1e18, None
+          for i in comp_list[0]:
+            for other in comp_list[1:]:
+              for j in other:
+                g = float(np.linalg.norm(np.maximum(0.0, np.maximum(segs[i][4], segs[j][4]) - np.minimum(segs[i][5], segs[j][5]))))
+                if g < best_gap:
+                  best_gap, best_pair = g, (segs[i][2], segs[j][2])
+          out.append(
+              f"DISCONNECTED_NETWORK: {nc} has {len(comps)} separate components"
+              f" (sizes={sizes}, joint_tol={joint_tol:.0f}mm; closest gap"
+              f" {best_gap:.1f}mm between {best_pair[0]} and {best_pair[1]})"
+          )
+        else:
+          out.append(f"NETWORK_CONNECTED: {nc} ({len(segs)} segments, 1 connected component)")
+
+      if msgs or no_body or zero_vol or total_clashes or disconn_count:
         out.append(
-            "ACTION: Fix ALL reported schema/no_body/zero_volume/clash groups"
-            " together in ONE clean edit, then re-run audit_artifact until"
-            " 0 errors and 0 clashes."
+            "ACTION: Fix ALL reported schema/no_body/zero_volume/clash/disconnected"
+            " groups together in ONE clean edit, then re-run audit_artifact until"
+            " 0 errors, 0 clashes, and all networks connected."
         )
       else:
         out.append(
             "IFC_AUDIT_PASS: 0 schema errors, 0 no_body, 0 zero_volume, 0"
-            f" clashes > {tol_mm}mm!"
+            f" clashes > {tol_mm}mm, all distribution networks connected!"
         )
     finally:
       try:
