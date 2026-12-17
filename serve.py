@@ -681,6 +681,14 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
     try:
       model = ifcopenshell.open(tmp_ifc)
       out.append(f"IFC SCHEMA: {model.schema}")
+      unit_err = None
+      try:
+        import ifcopenshell.util.unit as _ifc_unit
+        uscale = _ifc_unit.calculate_unit_scale(model)
+        out.append(f"UNIT_SCALE_TO_METRES: {uscale}")
+      except Exception as ue:  # pylint: disable=broad-exception-caught
+        unit_err = f"{type(ue).__name__}: {str(ue)[:200]}"
+        out.append(f"UNIT_ERROR: {unit_err}")
       msgs = []
       try:
         logger = ifcopenshell.validate.json_logger()
@@ -696,7 +704,7 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
       settings.set("use-world-coords", True)
 
       counts = collections.Counter()
-      no_body, zero_vol, solids = [], [], []
+      no_body, zero_vol, thin_solids, solids = [], [], [], []
       for elem in model.by_type("IfcProduct"):
         if (
             elem.is_a("IfcOpeningElement")
@@ -734,8 +742,28 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
             )
           mn = verts.min(axis=0)
           mx = verts.max(axis=0)
+          dims = mx - mn
+          if (
+              float(dims.min()) < 5.0
+              and not elem.is_a("IfcPlate")
+              and not elem.is_a("IfcCovering")
+              and not elem.is_a("IfcSite")
+          ):
+            thin_solids.append(
+                f"#{elem.id()} {elem.is_a()} {name!r}"
+                f" (dims={dims[0]:.1f}x{dims[1]:.1f}x{dims[2]:.1f}mm)"
+            )
           solids.append(
-              (elem.id(), elem.is_a(), str(name), str(otype), mn, mx, vol)
+              (
+                  elem.id(),
+                  elem.is_a(),
+                  str(name),
+                  str(otype),
+                  mn,
+                  mx,
+                  vol,
+                  str(ptype),
+              )
           )
         except Exception as e:  # pylint: disable=broad-exception-caught
           no_body.append(
@@ -754,6 +782,12 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
       out.append(f"ZERO_VOLUME_ERRORS: {len(zero_vol)}")
       for x in zero_vol[:15]:
         out.append(f"  [ZERO_VOL] {x}")
+      if thin_solids:
+        out.append(
+            f"THIN_SOLID_WARNINGS (<5mm dim, check true physical cross-section!): {len(thin_solids)}"
+        )
+        for x in thin_solids[:15]:
+          out.append(f"  [THIN_SOLID] {x}")
 
       total_clashes = 0
       if solids:
@@ -794,16 +828,23 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
           out.append(f"  [CLASH] {c}")
 
       # General connected-components audit for IFC distribution segment networks
-      net_classes = (
+      net_classes = {
           "IfcCableCarrierSegment",
           "IfcCableSegment",
           "IfcPipeSegment",
           "IfcDuctSegment",
-      )
+          "IfcDistributionFlowElement",
+          "IfcFlowSegment",
+      }
       disconn_count = 0
       joint_tol = 250.0
-      for nc in net_classes:
-        segs = [s for s in solids if s[1] == nc]
+      net_groups = collections.defaultdict(list)
+      for s in solids:
+        if s[1] in net_classes:
+          subtag = (s[7] or s[3] or "").strip()
+          gkey = f"{s[1]}[{subtag}]" if subtag else s[1]
+          net_groups[gkey].append(s)
+      for gkey, segs in sorted(net_groups.items()):
         if len(segs) < 2:
           continue
         parent = list(range(len(segs)))
@@ -825,7 +866,6 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
         if len(comps) > 1:
           disconn_count += 1
           sizes = sorted((len(v) for v in comps.values()), reverse=True)
-          # Find closest gap between the largest component and any other component
           comp_list = sorted(comps.values(), key=len, reverse=True)
           best_gap, best_pair = 1e18, None
           for i in comp_list[0]:
@@ -835,23 +875,23 @@ def _audit_local_bytes(path: str, data: bytes, tol_mm: float) -> str:
                 if g < best_gap:
                   best_gap, best_pair = g, (segs[i][2], segs[j][2])
           out.append(
-              f"DISCONNECTED_NETWORK: {nc} has {len(comps)} separate components"
+              f"DISCONNECTED_NETWORK: {gkey} has {len(comps)} separate components"
               f" (sizes={sizes}, joint_tol={joint_tol:.0f}mm; closest gap"
               f" {best_gap:.1f}mm between {best_pair[0]} and {best_pair[1]})"
           )
         else:
-          out.append(f"NETWORK_CONNECTED: {nc} ({len(segs)} segments, 1 connected component)")
+          out.append(f"NETWORK_CONNECTED: {gkey} ({len(segs)} segments, 1 connected component)")
 
-      if msgs or no_body or zero_vol or total_clashes or disconn_count:
+      if msgs or unit_err or no_body or zero_vol or thin_solids or total_clashes or disconn_count:
         out.append(
-            "ACTION: Fix ALL reported schema/no_body/zero_volume/clash/disconnected"
+            "ACTION: Fix ALL reported schema/unit/no_body/zero_volume/thin_solid/clash/disconnected"
             " groups together in ONE clean edit, then re-run audit_artifact until"
-            " 0 errors, 0 clashes, and all networks connected."
+            " 0 errors, 0 clashes, no degenerate thin solids, and all networks connected."
         )
       else:
         out.append(
-            "IFC_AUDIT_PASS: 0 schema errors, 0 no_body, 0 zero_volume, 0"
-            f" clashes > {tol_mm}mm, all distribution networks connected!"
+            "IFC_AUDIT_PASS: 0 schema/unit errors, 0 no_body, 0 zero_volume, 0"
+            f" thin solids, 0 clashes > {tol_mm}mm, all distribution networks connected!"
         )
     finally:
       try:
